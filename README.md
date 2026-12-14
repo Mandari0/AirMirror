@@ -40,7 +40,7 @@ local network.
 
 ## Install
 
-1. Download `AirMirror-Setup-1.1.0.exe` from [Releases](../../releases).
+1. Download `AirMirror-Setup-1.1.1.exe` from [Releases](../../releases).
 2. Run the installer. It asks for administrator rights once and installs to
    `C:\Program Files\AirMirror`.
 3. The installer creates an inbound firewall rule for `uxplay.exe` and optional
@@ -65,6 +65,9 @@ The installer is not code-signed, so Windows SmartScreen may show
 ## Settings
 
 Right-click the tray icon → **Settings**.
+
+The Settings window can be resized vertically. When shortened, use the mouse
+wheel or scrollbar to reach settings. **Save** and **Cancel** stay at the bottom.
 
 | Setting | Description |
 |---|---|
@@ -146,7 +149,7 @@ bash build-portable.sh
 ```
 
 Finally compile `installer.iss` with Inno Setup 6 (or run `ISCC.exe installer.iss`).
-The result is `installer\AirMirror-Setup-1.1.0.exe`.
+The result is `installer\AirMirror-Setup-1.1.1.exe`.
 
 The portable bundle is written to `build\portable\uxplay` and the frozen app to
 `dist\AirMirror`.

@@ -2408,10 +2408,123 @@ class RoundEntry(tk.Canvas):
         self.anim.run(120, frame)
 
 
+class SettingsScrollbar(tk.Canvas):
+    """Compact rounded scrollbar for the settings content."""
+
+    WIDTH = 12
+    MIN_THUMB = 28
+
+    def __init__(self, parent, content, colors):
+        super().__init__(
+            parent, width=self.WIDTH, bg=colors["bg"],
+            highlightthickness=0, bd=0, cursor="hand2",
+        )
+        self.content = content
+        self.colors = colors
+        self.first = 0.0
+        self.last = 1.0
+        self.thumb_top = 0
+        self.thumb_height = 0
+        self.drag_offset = None
+        self.hover = False
+        self._thumb_photo = None
+        self.bind("<Configure>", lambda _event: self._draw())
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+        self.bind("<ButtonPress-1>", self._on_press)
+        self.bind("<B1-Motion>", self._on_drag)
+        self.bind("<ButtonRelease-1>", self._on_release)
+        self._draw()
+
+    def set(self, first, last):
+        self.first = max(0.0, min(1.0, float(first)))
+        self.last = max(self.first, min(1.0, float(last)))
+        self._draw()
+
+    def _draw(self):
+        self.delete("all")
+        track_top = 5
+        track_height = max(1, self.winfo_height() - track_top * 2)
+        visible = self.last - self.first
+        if visible >= 0.999:
+            self.thumb_height = track_height
+            self.thumb_top = track_top
+            self._thumb_photo = None
+            return
+
+        self.thumb_height = min(
+            track_height,
+            max(self.MIN_THUMB, round(track_height * visible)),
+        )
+        travel = track_height - self.thumb_height
+        scrollable = max(0.001, 1.0 - visible)
+        self.thumb_top = track_top + round(
+            travel * min(1.0, self.first / scrollable)
+        )
+        thumb_width = 8 if self.hover or self.drag_offset is not None else 6
+        color = self.colors["muted"] if self.hover or self.drag_offset is not None \
+            else self.colors["border"]
+        self._thumb_photo = rounded_photo(
+            thumb_width, self.thumb_height, thumb_width // 2, color
+        )
+        self.create_image(
+            self.WIDTH / 2, self.thumb_top,
+            anchor="n", image=self._thumb_photo,
+        )
+
+    def _on_enter(self, _event=None):
+        self.hover = True
+        self._draw()
+
+    def _on_leave(self, _event=None):
+        if self.drag_offset is None:
+            self.hover = False
+            self._draw()
+
+    def _on_press(self, event):
+        if self.last - self.first >= 0.999:
+            return
+        if self.thumb_top <= event.y <= self.thumb_top + self.thumb_height:
+            self.drag_offset = event.y - self.thumb_top
+            self.grab_set()
+        else:
+            self.content.yview_scroll(
+                -1 if event.y < self.thumb_top else 1, "pages"
+            )
+
+    def _on_drag(self, event):
+        if self.drag_offset is None:
+            return
+        track_top = 5
+        track_height = max(1, self.winfo_height() - track_top * 2)
+        travel = track_height - self.thumb_height
+        if travel <= 0:
+            return
+        thumb_top = max(
+            track_top,
+            min(track_top + travel, event.y - self.drag_offset),
+        )
+        fraction = (thumb_top - track_top) / travel
+        self.content.yview_moveto(fraction * (1.0 - (self.last - self.first)))
+
+    def _on_release(self, event):
+        self.drag_offset = None
+        try:
+            self.grab_release()
+        except tk.TclError:
+            pass
+        self.hover = (
+            0 <= event.x < self.winfo_width()
+            and 0 <= event.y < self.winfo_height()
+        )
+        self._draw()
+
+
 # ---------------------------------------------------------------- settings ---
 
 class SettingsWindow:
     WIDTH = 520
+    MIN_HEIGHT = 460
     PAD = 22
     CARD_W = WIDTH - 2 * PAD          # 476
     INNER_W = CARD_W - 24             # 452
@@ -2423,6 +2536,9 @@ class SettingsWindow:
         self.c = palette(system_is_dark())
         self.win = None
         self.body = None
+        self.body_canvas = None
+        self._last_height = None
+        self._wheel_bindings = []
         self._toggle_keys = ("now_playing", "animated_backdrop", "sync", "audio",
                              "fullscreen")
         self.state = {
@@ -2472,10 +2588,14 @@ class SettingsWindow:
             height = frame.winfo_reqheight() + 16
             holder.configure(height=height)
             holder.delete("bg")
-            photo = rounded_photo(self.CARD_W, height, 14, self.c["card"])
+            width = max(self.CARD_W, holder.winfo_width())
+            photo = rounded_photo(width, height, 14, self.c["card"])
             holder.create_image(0, 0, anchor="nw", image=photo, tags="bg")
             holder._bg_photo = photo
             holder.tag_lower("bg")
+        if self.body_canvas is not None and self.body is not None:
+            self.body.update_idletasks()
+            self.body_canvas.configure(height=self.body.winfo_reqheight())
 
     def _row(self, parent):
         row = tk.Frame(parent, bg=self.c["card"])
@@ -2554,6 +2674,7 @@ class SettingsWindow:
                     self._animate_in()
                     return
                 if self.win.winfo_exists():
+                    self._unbind_scroll_wheel()
                     self.win.destroy()  # rebuild in the new language
                 self.win = None
             except Exception:
@@ -2565,7 +2686,8 @@ class SettingsWindow:
         win.withdraw()  # avoid a flash at the default position before we place it
         win.title(tr("settings_window_title"))
         win.configure(bg=c["bg"])
-        win.resizable(False, False)
+        win.resizable(False, True)
+        win.minsize(self.WIDTH, self.MIN_HEIGHT)
         if ICON_FILE.exists():
             try:
                 win.iconbitmap(str(ICON_FILE))
@@ -2574,9 +2696,11 @@ class SettingsWindow:
 
         outer = tk.Frame(win, bg=c["bg"], padx=self.PAD, pady=14)
         outer.pack(fill="both", expand=True)
+        outer.grid_columnconfigure(0, weight=1)
+        outer.grid_rowconfigure(1, weight=1)
 
         head = tk.Frame(outer, bg=c["bg"])
-        head.pack(fill="x", pady=(0, 14))
+        head.grid(row=0, column=0, sticky="ew", pady=(0, 14))
 
         titles = tk.Frame(head, bg=c["bg"])
         titles.pack(side="left", fill="x", expand=True)
@@ -2593,15 +2717,32 @@ class SettingsWindow:
         lang_select.pack(side="right", padx=(12, 0), pady=(2, 0))
         Tooltip(lang_select, tr("language_hint"), c)
 
-        self.body = tk.Frame(outer, bg=c["bg"], width=self.CARD_W)
-        self.body.pack(fill="x")
+        body_area = tk.Frame(outer, bg=c["bg"])
+        body_area.grid(row=1, column=0, sticky="nsew")
+        self.body_canvas = tk.Canvas(
+            body_area, bg=c["bg"], highlightthickness=0, bd=0,
+            width=self.CARD_W - 16, height=1,
+        )
+        scrollbar = SettingsScrollbar(body_area, self.body_canvas, c)
+        self.body_canvas.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+        self.body_canvas.pack(side="left", fill="both", expand=True)
+        self.body = tk.Frame(
+            self.body_canvas, bg=c["bg"], width=self.CARD_W - 16
+        )
+        self.body_canvas.create_window(
+            (0, 0), window=self.body, anchor="nw", width=self.CARD_W - 16,
+        )
+        self.body.bind("<Configure>", self._update_scroll_region)
 
         self._cards = []  # drop references to widgets of a previously closed window
         self._build_general()
         self._layout_cards()
+        self._wheel_bindings = []
+        self._bind_scroll_wheel(body_area)
 
         buttons = tk.Frame(outer, bg=c["bg"])
-        buttons.pack(fill="x", pady=(2, 0))
+        buttons.grid(row=2, column=0, sticky="ew", pady=(2, 0))
         RoundButton(buttons, tr("cancel"), self.close, c, kind="ghost",
                     height=34, radius=10, bg=c["bg"]).pack(side="right")
         RoundButton(buttons, tr("save"), self.save, c, kind="primary",
@@ -2626,6 +2767,7 @@ class SettingsWindow:
         except Exception:
             return
         win.deiconify()
+        self._disable_maximize()
         win.lift()
         win.focus_force()
 
@@ -2639,12 +2781,66 @@ class SettingsWindow:
 
         self.win_anim.run(200, frame, on_done=done)
 
+    def _disable_maximize(self):
+        try:
+            user32 = ctypes.windll.user32
+            user32.GetParent.argtypes = (ctypes.c_void_p,)
+            user32.GetParent.restype = ctypes.c_void_p
+            hwnd = user32.GetParent(self.win.winfo_id())
+            user32.GetWindowLongW.argtypes = (ctypes.c_void_p, ctypes.c_int)
+            user32.GetWindowLongW.restype = ctypes.c_long
+            user32.SetWindowLongW.argtypes = (
+                ctypes.c_void_p, ctypes.c_int, ctypes.c_long
+            )
+            user32.SetWindowLongW.restype = ctypes.c_long
+            user32.SetWindowPos.argtypes = (
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                ctypes.c_int, ctypes.c_int, ctypes.c_uint,
+            )
+            style = user32.GetWindowLongW(hwnd, -16)
+            user32.SetWindowLongW(hwnd, -16, style & ~0x00010000)
+            user32.SetWindowPos(
+                hwnd, None, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0020
+            )
+        except Exception:
+            pass
+
+    def _bind_scroll_wheel(self, widget):
+        function_id = widget.bind("<MouseWheel>", self._on_mousewheel, add="+")
+        self._wheel_bindings.append((widget, function_id))
+        for child in widget.winfo_children():
+            self._bind_scroll_wheel(child)
+
+    def _unbind_scroll_wheel(self):
+        for widget, function_id in self._wheel_bindings:
+            try:
+                widget.unbind("<MouseWheel>", function_id)
+            except tk.TclError:
+                pass
+        self._wheel_bindings.clear()
+
+    def _on_mousewheel(self, event):
+        steps = int(-event.delta / 120 * 3)
+        if steps == 0 and event.delta:
+            steps = -1 if event.delta > 0 else 1
+        if steps:
+            self.body_canvas.yview_scroll(steps, "units")
+        return "break"
+
+    def _update_scroll_region(self, _event=None):
+        if self.body_canvas is not None:
+            self.body_canvas.configure(
+                scrollregion=self.body_canvas.bbox("all")
+            )
+
     def _resize(self):
         if self.win is None:
             return
         self.win.update_idletasks()
         width = self.WIDTH
         height = self.win.winfo_reqheight()
+        if self._last_height is not None:
+            height = max(self.MIN_HEIGHT, self._last_height)
         _l, _t, right, bottom = NowPlayingWindow._work_area()
         x = max(_l, (right - _l - width) // 2 + _l)
         y = max(_t, (bottom - _t - height) // 2 + _t - 30)
@@ -2704,6 +2900,10 @@ class SettingsWindow:
             return
         self._closing = True
         try:
+            self._last_height = win.winfo_height()
+        except Exception:
+            pass
+        try:
             alpha = float(win.attributes("-alpha"))
         except Exception:
             alpha = 1.0
@@ -2716,6 +2916,7 @@ class SettingsWindow:
 
         def done():
             self._closing = False
+            self._unbind_scroll_wheel()
             try:
                 win.destroy()
             except Exception:
