@@ -4,6 +4,7 @@
 
 import ctypes
 import json
+import math
 import os
 import queue
 import re
@@ -131,9 +132,12 @@ STRINGS = {
     "device_name": {"en": "Device name", "ru": "Имя устройства"},
     "device_name_hint": {"en": "how the PC appears in the AirPlay menu on your phone",
                          "ru": "как ПК называется в меню AirPlay на телефоне"},
+    "device_name_placeholder": {"en": "e.g. Living Room", "ru": "например, Гостиная"},
     "window_title": {"en": "Mirroring window title", "ru": "Название окна трансляции"},
     "window_title_hint": {"en": "empty — the device name is used",
                           "ru": "пусто — будет имя устройства"},
+    "window_title_placeholder": {"en": "Auto: device name",
+                                 "ru": "Авто: имя устройства"},
     "section_quality": {"en": "QUALITY AND LATENCY", "ru": "КАЧЕСТВО И ЗАДЕРЖКА"},
     "resolution": {"en": "Resolution", "ru": "Разрешение"},
     "resolution_hint": {"en": "video frame from the phone", "ru": "кадр трансляции с телефона"},
@@ -312,7 +316,16 @@ def round_window_corners(win):
 
 
 class Animator:
-    """Small frame-based tween helper bound to a Tk widget."""
+    """Time-based tween helper for Tk widgets.
+
+    Tk rounds short ``after()`` delays (2–12 ms) up to the 15.6 ms Windows
+    timer tick.  ``after(1)`` is the one delay that stays high-resolution, so
+    the animation clocks on it and limits drawing to roughly 240 fps.  Progress
+    is calculated from ``perf_counter()``: a late callback never skips or
+    stretches the easing curve, which keeps motion smooth on 144–240 Hz screens.
+    """
+
+    FRAME_S = 0.004
 
     def __init__(self, widget):
         self.widget = widget
@@ -326,40 +339,64 @@ class Animator:
                 pass
             self.job = None
 
-    def run(self, duration_ms, on_frame, on_done=None, step_ms=16):
+    def run(self, duration_ms, on_frame, on_done=None, step_ms=None):
         """on_frame receives an eased 0..1 progress value."""
         self.cancel()
-        frames = max(1, int(duration_ms / step_ms))
-        state = {"i": 0}
+        duration = max(0.001, float(duration_ms) / 1000.0)
+        started = time.perf_counter()
+        next_frame = started
+        interval = self.FRAME_S if step_ms is None else max(0.001, step_ms / 1000.0)
 
         def tick():
+            nonlocal next_frame
             self.job = None
             try:
                 if not self.widget.winfo_exists():
                     return
             except Exception:
                 return
-            state["i"] += 1
-            on_frame(ease_out(state["i"] / frames))
-            if state["i"] < frames:
-                self.job = self.widget.after(step_ms, tick)
+            now = time.perf_counter()
+            progress = min(1.0, (now - started) / duration)
+            if now >= next_frame or progress >= 1.0:
+                on_frame(ease_out(progress))
+                next_frame = now + interval
+            if progress < 1.0:
+                self.job = self.widget.after(1, tick)
             elif on_done is not None:
                 on_done()
 
-        self.job = self.widget.after(step_ms, tick)
+        self.job = self.widget.after(1, tick)
 
 
 def palette(dark):
     if dark:
         return {
-            "bg": "#1c1c1e", "card": "#2c2c2e", "fg": "#f2f2f7",
-            "muted": "#98989f", "accent": "#5a5a5e", "border": "#3a3a3c",
-            "hover": "#3a3a3c",
+            "bg": "#18191d", "card": "#23262d", "fg": "#f4f6fa",
+            "muted": "#a3aab7", "section": "#aeb6c6",
+            "placeholder": "#7c8493",
+            "accent": "#2563eb", "accent_hover": "#2f6fed",
+            "accent_pressed": "#1d4ed8", "accent_soft": "#22345b",
+            "focus": "#5b9bff", "on_accent": "#ffffff",
+            "border": "#343945", "border_strong": "#485064",
+            "card_border": "#30343e", "divider": "#30343e",
+            "field": "#1b1d23", "field_hover": "#20232b",
+            "hover": "#2c303a",
+            "track_off": "#404654", "track_off_border": "#5a6375",
+            "knob_off": "#c6ccd7",
         }
     return {
-        "bg": "#f2f2f7", "card": "#ffffff", "fg": "#1c1c1e",
-        "muted": "#6e6e73", "accent": "#8e8e93", "border": "#d8d8dd",
-        "hover": "#ececf0",
+        "bg": "#f3f5f9", "card": "#ffffff", "fg": "#17191e",
+        "muted": "#657083", "section": "#556176",
+        "placeholder": "#768195",
+        "accent": "#2563eb", "accent_hover": "#1d4ed8",
+        "accent_pressed": "#1e40af", "accent_soft": "#e8f0ff",
+        "focus": "#2563eb", "on_accent": "#ffffff",
+        "border": "#dce2ec", "border_strong": "#c5cedd",
+        "card_border": "#e2e7ef", "divider": "#e8ecf3",
+        "field": "#f7f9fc", "field_hover": "#ffffff",
+        "hover": "#eef2f8",
+        "track_off": "#cbd3e0", "track_off_border": "#b7c1d1",
+        "knob_off": "#ffffff",
     }
 
 
@@ -1648,7 +1685,10 @@ class NowPlayingWindow:
             return
         w, h, x, y = self._home
         try:
-            win.attributes("-alpha", 0.0)
+            # Keep the first paint non-zero so layout/compositing finishes
+            # before the reveal tween starts; 1% is visually indistinguishable
+            # from transparent for these few milliseconds.
+            win.attributes("-alpha", 0.01)
         except Exception:
             return
 
@@ -1660,6 +1700,10 @@ class NowPlayingWindow:
             win.attributes("-alpha", 1.0)
             win.geometry(f"{w}x{h}+{x}+{y}")
 
+        try:
+            win.update()  # drain the first paint before timing the reveal
+        except Exception:
+            pass
         self.win_anim.run(190, frame, on_done=done)
 
     # -- content -----------------------------------------------------------
@@ -1998,25 +2042,40 @@ class PillToggle(tk.Canvas):
         self.value = bool(value)
         self.command = command
         self.p = 1.0 if self.value else 0.0
+        self.hovered = False
         self.anim = Animator(self)
         self.bind("<Button-1>", self._click)
+        self.bind("<Enter>", lambda _e: self._set_hover(True))
+        self.bind("<Leave>", lambda _e: self._set_hover(False))
         self._draw()
 
     def _draw(self):
         self.delete("all")
         p = self.p
-        track = blend(self.c["border"], self.c["accent"], p)
-        # a real pill: two caps plus a body, smoother than a smoothed polygon
-        r = self.h / 2
-        self.create_oval(0, 0, self.h, self.h, fill=track, outline="")
-        self.create_oval(self.w - self.h, 0, self.w, self.h, fill=track, outline="")
-        self.create_rectangle(r, 0, self.w - r, self.h, fill=track, outline="")
+        track = blend(self.c["track_off"], self.c["accent"], p)
+        outline = blend(self.c["track_off_border"], self.c["accent"], p)
+        if self.hovered:
+            lift = 0.10 if p > 0.5 else 0.16
+            track = blend(track, "#ffffff", lift)
+            outline = blend(outline, "#ffffff", lift)
+        # Supersampled sprites keep the capsule and the knob smooth at 1x.
+        photo = rounded_photo(self.w, self.h, self.h // 2, track, outline, 1)
+        self.create_image(0, 0, anchor="nw", image=photo)
+        self._track_photo = photo
         knob = self.h - 6
         x = 3 + (self.w - knob - 6) * p
-        # soft shadow under the knob, then the knob itself
-        shadow = blend(track, "#000000", 0.22)
-        self.create_oval(x, 4, x + knob, 4 + knob, fill=shadow, outline="")
-        self.create_oval(x, 3, x + knob, 3 + knob, fill="#ffffff", outline="")
+        shadow = rounded_photo(knob, knob, knob // 2,
+                               blend(track, "#000000", 0.28))
+        self.create_image(x, 4, anchor="nw", image=shadow)
+        self._shadow_photo = shadow
+        knob_color = blend(self.c["knob_off"], self.c["on_accent"], p)
+        face = rounded_photo(knob, knob, knob // 2, knob_color)
+        self.create_image(x, 3, anchor="nw", image=face)
+        self._knob_photo = face
+
+    def _set_hover(self, state):
+        self.hovered = bool(state)
+        self._draw()
 
     def _animate(self):
         target = 1.0 if self.value else 0.0
@@ -2076,20 +2135,21 @@ class RoundButton(tk.Canvas):
         c = self.c
         h = self.hover
         if self.kind == "primary":
-            fill = blend(c["accent"], "#ffffff", 0.12 * h)
-            fg, outline = "#ffffff", ""
+            fill = blend(c["accent"], c["accent_hover"], h)
+            fg, outline = c["on_accent"], ""
         elif self.kind == "ghost":
-            fill = blend(c["card"], c["hover"], h)
-            fg, outline = c["fg"], c["border"]
+            fill = blend(c["bg"], c["hover"], h)
+            fg = c["fg"]
+            outline = blend(c["border_strong"], c["muted"], 0.35 * h)
         elif self.kind == "tab":
             fill = c["accent"] if self.active else blend(c["card"], c["hover"], h)
-            fg = "#ffffff" if self.active else c["muted"]
+            fg = c["on_accent"] if self.active else c["muted"]
             outline = "" if self.active else c["border"]
         else:
             fill = blend(c["card"], c["hover"], h)
-            fg, outline = c["fg"], c["border"]
+            fg, outline = c["fg"], c["border_strong"]
         if self.pressed:
-            fill = blend(fill, "#000000", 0.10)
+            fill = c["accent_pressed"] if self.kind == "primary" else blend(fill, "#000000", 0.10)
         photo = rounded_photo(self.w, self.h, self.radius, fill,
                               outline or None, 1 if outline else 0)
         self.create_image(0, 0, anchor="nw", image=photo)
@@ -2128,7 +2188,7 @@ class RoundButton(tk.Canvas):
 class RoundSelect(tk.Canvas):
     """Rounded drop-down with a themed popup list (no native menu)."""
 
-    ITEM_H = 30
+    ITEM_H = 32
     PAD = 6
     _active = None  # the select whose popup is currently open
 
@@ -2147,13 +2207,19 @@ class RoundSelect(tk.Canvas):
         self.anim = Animator(self)
         self.popup = None
         self.popup_anim = None
+        self._list_anim = None
+        self._popup_closing = False
+        self._popup_geometry = None
+        self._popup_y = 0
         self._hover_index = None
+        self._row_hover = [0.0 for _ in self.values]
+        self._row_photos = []
         self._suppress_toggle = False
         self.bind("<Button-1>", self._toggle)
         self.bind("<Enter>", lambda _e: self._hover(True))
         self.bind("<Leave>", lambda _e: self._hover(False))
         self.variable.trace_add("write", lambda *_a: self._draw())
-        self.bind("<Destroy>", lambda _e: self._close_popup())
+        self.bind("<Destroy>", lambda _e: self._close_popup(immediate=True))
         try:
             self.winfo_toplevel().bind("<Button-1>", self._root_click, add="+")
         except Exception:
@@ -2163,17 +2229,19 @@ class RoundSelect(tk.Canvas):
     def _draw(self):
         self.delete("all")
         c = self.c
-        fill = blend(c["card"], c["hover"], self.hover)
-        photo = rounded_photo(self.w, self.h, 9, fill, c["border"], 1)
+        fill = blend(c["field"], c["field_hover"], self.hover)
+        outline = blend(c["border_strong"], c["focus"], 0.70 * self.hover)
+        photo = rounded_photo(self.w, self.h, 10, fill, outline, 1)
         self.create_image(0, 0, anchor="nw", image=photo)
         self._photo = photo
         text = self.variable.get()
         if len(text) > 24:
             text = text[:23] + "…"
-        self.create_text(12, self.h / 2, text=text, anchor="w", fill=c["fg"],
+        self.create_text(14, self.h / 2, text=text, anchor="w", fill=c["fg"],
                          font=("Segoe UI", 9))
-        self.create_text(self.w - 15, self.h / 2 + 1, text="▾", anchor="center",
-                         fill=c["muted"], font=("Segoe UI", 9))
+        chevron = blend(c["muted"], c["fg"], 0.45 * self.hover)
+        self.create_text(self.w - 16, self.h / 2 + 1, text="▾", anchor="center",
+                         fill=chevron, font=("Segoe UI", 9))
 
     def _hover(self, state):
         target = 1.0 if state else 0.0
@@ -2191,7 +2259,10 @@ class RoundSelect(tk.Canvas):
 
     def _toggle(self, _event=None):
         if self.popup is not None:
-            self._close_popup()
+            if self._popup_closing:
+                self._destroy_popup()
+            else:
+                self._close_popup()
             return
         if self._suppress_toggle:
             # this very click already closed the list via <FocusOut>
@@ -2206,7 +2277,7 @@ class RoundSelect(tk.Canvas):
         popup *before* the click reaches the canvas.  Without the flag the list
         would close here and immediately reopen in ``_toggle``.
         """
-        if self.popup is None:
+        if self.popup is None or self._popup_closing:
             return
         try:
             px, py = self.winfo_pointerxy()
@@ -2224,7 +2295,7 @@ class RoundSelect(tk.Canvas):
 
     def _root_click(self, event):
         """Close the list when the user clicks anywhere else in the window."""
-        if self.popup is None:
+        if self.popup is None or self._popup_closing:
             return
         try:
             if str(event.widget).startswith(str(self)):
@@ -2235,9 +2306,9 @@ class RoundSelect(tk.Canvas):
 
     def _open_popup(self):
         if RoundSelect._active is not None and RoundSelect._active is not self:
-            RoundSelect._active._close_popup()
-        if self.popup is not None:
-            self._close_popup()
+            RoundSelect._active._close_popup(immediate=True)
+        if self.popup is not None or self._popup_closing:
+            self._destroy_popup()
 
         c = self.c
         w, h = self._popup_size()
@@ -2268,17 +2339,31 @@ class RoundSelect(tk.Canvas):
                        highlightthickness=0, bd=0)
         cv.pack()
         self._popup_canvas = cv
-        self._card_photo = rounded_photo(w, h, 10, c["card"], c["border"], 1,
+        self._popup_closing = False
+        self._popup_geometry = (x, y, w, h)
+        self._popup_y = y
+        self._hover_index = None
+        self._row_hover = [0.0 for _ in self.values]
+        self._row_photos = []
+        self._card_photo = rounded_photo(w, h, 10, c["card"], c["border_strong"], 1,
                                          key=key)
         cv.create_image(0, 0, anchor="nw", image=self._card_photo)
         self._draw_items()
 
         cv.bind("<Motion>", self._pop_motion)
+        cv.bind("<Leave>", lambda _e: self._set_hover_index(None))
         cv.bind("<Button-1>", self._pop_click)
         top.bind("<Escape>", lambda _e: self._close_popup())
         top.bind("<FocusOut>", self._popup_focus_out)
 
-        top.geometry(f"{w}x{h}+{x}+{y}")
+        # Alpha must be zero before the window is mapped, otherwise the first
+        # composited frame flashes at full opacity before the tween starts.
+        can_fade = True
+        try:
+            top.attributes("-alpha", 0.0)
+        except Exception:
+            can_fade = False
+        top.geometry(f"{w}x{h}+{x}+{y + 6}")
         top.deiconify()
         RoundSelect._active = self
         try:
@@ -2287,55 +2372,96 @@ class RoundSelect(tk.Canvas):
         except Exception:
             pass
 
-        try:
-            top.attributes("-alpha", 0.0)
-        except Exception:
+        if not can_fade:
+            top.geometry(f"{w}x{h}+{x}+{y}")
             return
 
         def frame(t):
             try:
                 top.attributes("-alpha", t)
-                top.geometry(f"{w}x{h}+{x}+{y + int(5 * (1 - t))}")
+                self._popup_y = y + int(round(6 * (1 - t)))
+                top.geometry(f"{w}x{h}+{x}+{self._popup_y}")
             except Exception:
                 pass
 
         def done():
             try:
                 top.attributes("-alpha", 1.0)
+                self._popup_y = y
                 top.geometry(f"{w}x{h}+{x}+{y}")
             except Exception:
                 pass
 
         self.popup_anim = Animator(top)
-        self.popup_anim.run(100, frame, on_done=done)
+        self.popup_anim.run(125, frame, on_done=done)
 
     def _draw_items(self):
         cv = self._popup_canvas
         if cv is None:
             return
         cv.delete("item")
+        self._row_photos = []
         c = self.c
         current = self.variable.get()
+        weights = self._row_hover
         for i, value in enumerate(self.values):
             y = self.PAD + i * self.ITEM_H
-            if i == self._hover_index:
-                ph = rounded_photo(self.w - 12, self.ITEM_H - 2, 7, c["hover"])
-                cv.create_image(6, y + 1, anchor="nw", image=ph, tags="item")
-                self._hover_photo = ph
             selected = value == current
+            hover = weights[i] if i < len(weights) else 0.0
+            row_fill = None
+            if selected:
+                row_fill = blend(c["accent_soft"], c["accent"], 0.12 * hover)
+            elif hover > 0.004:
+                row_fill = blend(c["card"], c["hover"], hover)
+            if row_fill:
+                ph = rounded_photo(self.w - 12, self.ITEM_H - 4, 8, row_fill)
+                cv.create_image(6, y + 2, anchor="nw", image=ph, tags="item")
+                self._row_photos.append(ph)
             cv.create_text(
                 16, y + self.ITEM_H / 2, text=value, anchor="w", tags="item",
-                fill=c["fg"] if selected else c["muted"],
+                fill=c["fg"] if selected else blend(c["muted"], c["fg"], hover),
                 font=("Segoe UI", 9, "bold" if selected else "normal"),
             )
+            if selected:
+                cv.create_text(
+                    self.w - 18, y + self.ITEM_H / 2, text="✓", anchor="center",
+                    tags="item", fill=c["focus"], font=("Segoe UI Symbol", 9, "bold"),
+                )
 
     def _pop_motion(self, event):
         index = (event.y - self.PAD) // self.ITEM_H
         if not (0 <= index < len(self.values)):
             index = None
-        if index != self._hover_index:
-            self._hover_index = index
+        self._set_hover_index(index)
+
+    def _set_hover_index(self, index):
+        if index == self._hover_index:
+            return
+        self._hover_index = index
+        if self.popup is None or self._popup_closing or self._popup_canvas is None:
             self._draw_items()
+            return
+        if self._list_anim is not None:
+            self._list_anim.cancel()
+            self._list_anim = None
+        count = len(self.values)
+        start = list(self._row_hover)
+        if len(start) < count:
+            start.extend([0.0] * (count - len(start)))
+        targets = [1.0 if i == index else 0.0 for i in range(count)]
+        if max(abs(targets[i] - start[i]) for i in range(count)) < 0.002:
+            self._row_hover = targets
+            self._draw_items()
+            return
+
+        def frame(t):
+            self._row_hover = [
+                start[i] + (targets[i] - start[i]) * t for i in range(count)
+            ]
+            self._draw_items()
+
+        self._list_anim = Animator(self.popup)
+        self._list_anim.run(100, frame, on_done=lambda: setattr(self, "_list_anim", None))
 
     def _pop_click(self, event):
         index = (event.y - self.PAD) // self.ITEM_H
@@ -2349,16 +2475,66 @@ class RoundSelect(tk.Canvas):
         else:
             self._close_popup()
 
-    def _close_popup(self):
-        top, self.popup = self.popup, None
-        if RoundSelect._active is self:
-            RoundSelect._active = None
+    def _close_popup(self, immediate=False):
+        top = self.popup
         if top is None:
             return
+        if immediate:
+            self._destroy_popup()
+            return
+        if self._popup_closing:
+            return
+        self._popup_closing = True
+        if RoundSelect._active is self:
+            RoundSelect._active = None
+        try:
+            start_alpha = float(top.attributes("-alpha"))
+        except Exception:
+            start_alpha = 1.0
+        start_y = self._popup_y
         if self.popup_anim is not None:
             self.popup_anim.cancel()
             self.popup_anim = None
+        if self._list_anim is not None:
+            self._list_anim.cancel()
+            self._list_anim = None
         self._hover_index = None
+        x, y, w, h = self._popup_geometry or (
+            top.winfo_rootx(), top.winfo_rooty(), top.winfo_width(), top.winfo_height(),
+        )
+
+        def frame(t):
+            try:
+                top.attributes("-alpha", start_alpha * (1.0 - t))
+                self._popup_y = start_y + int(round(4 * t))
+                top.geometry(f"{w}x{h}+{x}+{self._popup_y}")
+            except Exception:
+                pass
+
+        def done():
+            self.popup_anim = None
+            if self.popup is top:
+                self._destroy_popup()
+
+        self.popup_anim = Animator(top)
+        self.popup_anim.run(90, frame, on_done=done)
+
+    def _destroy_popup(self):
+        top, self.popup = self.popup, None
+        self._popup_closing = False
+        if RoundSelect._active is self:
+            RoundSelect._active = None
+        for name in ("popup_anim", "_list_anim"):
+            anim = getattr(self, name, None)
+            if anim is not None:
+                anim.cancel()
+                setattr(self, name, None)
+        self._hover_index = None
+        self._row_hover = [0.0 for _ in self.values]
+        self._row_photos = []
+        self._popup_canvas = None
+        if top is None:
+            return
         try:
             top.destroy()
         except Exception:
@@ -2368,34 +2544,87 @@ class RoundSelect(tk.Canvas):
 class RoundEntry(tk.Canvas):
     """Entry with a rounded outline."""
 
-    def __init__(self, parent, variable, colors, width=416, height=36, show=None,
-                 bg=None):
+    def __init__(self, parent, variable, colors, width=416, height=40, show=None,
+                 bg=None, placeholder=None):
         super().__init__(
             parent, width=width, height=height, bg=bg or colors["card"],
             highlightthickness=0, bd=0,
         )
         self.c = colors
         self.w, self.h = width, height
+        self.variable = variable
+        self.placeholder = placeholder
+        self._focused = False
         self.entry = tk.Entry(
-            self, textvariable=variable, bg=colors["card"], fg=colors["fg"],
+            self, textvariable=variable, bg=colors["field"], fg=colors["fg"],
             insertbackground=colors["fg"], relief="flat", bd=0,
             font=("Segoe UI", 10), highlightthickness=0, show=show,
+            selectbackground=colors["accent"], selectforeground=colors["on_accent"],
         )
-        self.create_window(12, height / 2, anchor="w", window=self.entry,
-                           width=width - 24, height=height - 12)
+        self.create_window(14, height / 2, anchor="w", window=self.entry,
+                           width=width - 28, height=height - 12)
+        self.placeholder_label = None
+        if placeholder:
+            self.placeholder_label = tk.Label(
+                self.entry, text=placeholder, bg=colors["field"],
+                fg=colors["placeholder"], font=("Segoe UI", 10), bd=0,
+                padx=0, pady=0, anchor="w", cursor="xterm",
+            )
+            self.placeholder_label.bind("<Button-1>", self._activate)
         self.focus = 0.0
         self.anim = Animator(self)
         self._redraw()
-        self.entry.bind("<FocusIn>", lambda _e: self._focus(True))
-        self.entry.bind("<FocusOut>", lambda _e: self._focus(False))
+        self.entry.bind("<FocusIn>", self._on_focus_in)
+        self.entry.bind("<FocusOut>", self._on_focus_out)
+        self._trace_id = variable.trace_add("write", self._on_variable)
+        self.bind("<Destroy>", self._on_destroy)
+        self._sync_placeholder()
 
     def _redraw(self):
         self.delete("shape")
-        border = blend(self.c["border"], self.c["accent"], self.focus)
-        photo = rounded_photo(self.w, self.h, 9, self.c["card"], border, 1)
+        fill = blend(self.c["field"], self.c["field_hover"], 0.35 * self.focus)
+        border = blend(self.c["border_strong"], self.c["focus"], self.focus)
+        photo = rounded_photo(self.w, self.h, 10, fill, border, 1)
         self.create_image(0, 0, anchor="nw", image=photo, tags="shape")
         self._shape_photo = photo
         self.tag_lower("shape")
+
+    def _sync_placeholder(self, *_args):
+        label = self.placeholder_label
+        if label is None:
+            return
+        # Read the variable rather than the Entry: Tk may call this trace
+        # just before the Entry's own textvariable trace has refreshed it.
+        if not self._focused and not self.variable.get():
+            label.place(x=1, rely=0.54, anchor="w")
+            label.lift()
+        else:
+            label.place_forget()
+
+    def _activate(self, _event=None):
+        self.entry.focus_set()
+        self.entry.icursor("end")
+        return "break"
+
+    def _on_variable(self, *_args):
+        self._sync_placeholder()
+
+    def _on_focus_in(self, _event=None):
+        self._focused = True
+        self._sync_placeholder()
+        self._focus(True)
+
+    def _on_focus_out(self, _event=None):
+        self._focused = False
+        self._sync_placeholder()
+        self._focus(False)
+
+    def _on_destroy(self, event):
+        if event.widget is self:
+            try:
+                self.variable.trace_remove("write", self._trace_id)
+            except Exception:
+                pass
 
     def _focus(self, state):
         target = 1.0 if state else 0.0
@@ -2411,16 +2640,17 @@ class RoundEntry(tk.Canvas):
 class SettingsScrollbar(tk.Canvas):
     """Compact rounded scrollbar for the settings content."""
 
-    WIDTH = 12
+    WIDTH = 10
     MIN_THUMB = 28
 
-    def __init__(self, parent, content, colors):
+    def __init__(self, parent, content, colors, on_user_scroll=None):
         super().__init__(
             parent, width=self.WIDTH, bg=colors["bg"],
             highlightthickness=0, bd=0, cursor="hand2",
         )
         self.content = content
         self.colors = colors
+        self.on_user_scroll = on_user_scroll
         self.first = 0.0
         self.last = 1.0
         self.thumb_top = 0
@@ -2463,7 +2693,7 @@ class SettingsScrollbar(tk.Canvas):
         )
         thumb_width = 8 if self.hover or self.drag_offset is not None else 6
         color = self.colors["muted"] if self.hover or self.drag_offset is not None \
-            else self.colors["border"]
+            else self.colors["border_strong"]
         self._thumb_photo = rounded_photo(
             thumb_width, self.thumb_height, thumb_width // 2, color
         )
@@ -2484,6 +2714,8 @@ class SettingsScrollbar(tk.Canvas):
     def _on_press(self, event):
         if self.last - self.first >= 0.999:
             return
+        if self.on_user_scroll is not None:
+            self.on_user_scroll()
         if self.thumb_top <= event.y <= self.thumb_top + self.thumb_height:
             self.drag_offset = event.y - self.thumb_top
             self.grab_set()
@@ -2523,12 +2755,19 @@ class SettingsScrollbar(tk.Canvas):
 # ---------------------------------------------------------------- settings ---
 
 class SettingsWindow:
-    WIDTH = 520
+    WIDTH = 540
     MIN_HEIGHT = 460
-    PAD = 22
-    CARD_W = WIDTH - 2 * PAD          # 476
-    INNER_W = CARD_W - 24             # 452
-    CONTENT_W = INNER_W - 32          # 420
+    PAD = 24
+    SCROLL_GAP = 6
+    # The scrollbar lives in the right gutter, outside the card column.
+    CARD_W = WIDTH - 2 * PAD - SettingsScrollbar.WIDTH - SCROLL_GAP  # 476
+    RIGHT_PAD = PAD + SettingsScrollbar.WIDTH + SCROLL_GAP            # 40
+    CARD_PAD_X = 24
+    CARD_PAD_Y = 12
+    CARD_RADIUS = 14
+    CONTENT_W = CARD_W - 2 * CARD_PAD_X                               # 428
+    WHEEL_NOTCH_PX = 96.0
+    SCROLL_TAU = 0.045
 
     def __init__(self, app):
         self.app = app
@@ -2551,6 +2790,11 @@ class SettingsWindow:
         self._home = None
         self._closing = False
         self._built_language = None
+        self._scroll_anim_job = None
+        self._scroll_pos = 0.0
+        self._scroll_target = 0.0
+        self._scroll_last_tick = 0.0
+        self._scroll_last_draw = 0.0
 
     # -- helpers -----------------------------------------------------------
     def _label(self, parent, text, size=10, bold=False, color=None, bg=None, wrap=0):
@@ -2563,73 +2807,93 @@ class SettingsWindow:
     def _caption(self, parent, text, wrap=None):
         return tk.Label(
             parent, text=text, bg=self.c["card"], fg=self.c["muted"],
-            font=("Segoe UI", 8), anchor="w", justify="left",
+            font=("Segoe UI", 9), anchor="w", justify="left",
             wraplength=wrap or self.CONTENT_W,
         )
 
     def _section(self, parent, text, top=0):
+        row = tk.Frame(parent, bg=self.c["bg"])
+        row.pack(anchor="w", pady=(top, 8))
+        marker = tk.Canvas(
+            row, width=3, height=12, bg=self.c["bg"], highlightthickness=0, bd=0,
+        )
+        marker.pack(side="left")
+        photo = rounded_photo(3, 12, 1, self.c["accent"])
+        marker.create_image(0, 0, anchor="nw", image=photo)
+        marker._photo = photo
         tk.Label(
-            parent, text=text, bg=self.c["bg"], fg=self.c["muted"],
+            row, text=text, bg=self.c["bg"], fg=self.c.get("section", self.c["muted"]),
             font=("Segoe UI", 8, "bold"), anchor="w",
-        ).pack(anchor="w", pady=(top, 5))
+        ).pack(side="left", padx=(8, 0))
 
     def _card(self, parent):
         holder = tk.Canvas(parent, bg=self.c["bg"], highlightthickness=0, bd=0,
                            width=self.CARD_W, height=10)
-        holder.pack(fill="x", pady=(0, 12))
-        frame = tk.Frame(holder, bg=self.c["card"], padx=16, pady=6)
-        holder.create_window(12, 8, anchor="nw", window=frame, width=self.INNER_W)
+        holder.pack(fill="x")
+        frame = tk.Frame(holder, bg=self.c["card"])
+        holder.create_window(self.CARD_PAD_X, self.CARD_PAD_Y, anchor="nw",
+                             window=frame, width=self.CONTENT_W)
         self._cards.append((holder, frame))
         return holder, frame
 
     def _layout_cards(self):
         for holder, frame in self._cards:
             frame.update_idletasks()
-            height = frame.winfo_reqheight() + 16
+            height = frame.winfo_reqheight() + self.CARD_PAD_Y * 2
             holder.configure(height=height)
             holder.delete("bg")
-            width = max(self.CARD_W, holder.winfo_width())
-            photo = rounded_photo(width, height, 14, self.c["card"])
+            photo = rounded_photo(
+                self.CARD_W, height, self.CARD_RADIUS, self.c["card"],
+                self.c["card_border"], 1,
+            )
             holder.create_image(0, 0, anchor="nw", image=photo, tags="bg")
             holder._bg_photo = photo
             holder.tag_lower("bg")
         if self.body_canvas is not None and self.body is not None:
             self.body.update_idletasks()
             self.body_canvas.configure(height=self.body.winfo_reqheight())
+            self._update_scroll_region()
 
     def _row(self, parent):
         row = tk.Frame(parent, bg=self.c["card"])
-        row.pack(fill="x", pady=5)
+        row.pack(fill="x", pady=4)
         text = tk.Frame(row, bg=self.c["card"])
         text.pack(side="left", fill="x", expand=True)
         return row, text
 
+    def _divider(self, parent):
+        tk.Frame(parent, bg=self.c["divider"], height=1).pack(fill="x", pady=(1, 1))
+
     def _toggle_row(self, parent, key, title, hint):
         row, text = self._row(parent)
         self._label(text, title, 10, bold=True).pack(anchor="w")
-        self._caption(text, hint, wrap=self.CONTENT_W - 70).pack(anchor="w")
+        self._caption(text, hint, wrap=self.CONTENT_W - 76).pack(anchor="w", pady=(1, 0))
 
         def changed(value, k=key):
             self.state[k] = value
 
         toggle = PillToggle(row, self.c, self.state.get(key, False), command=changed)
-        toggle.pack(side="right", padx=(10, 0))
+        toggle.pack(side="right", padx=(12, 0))
         return toggle
 
     def _select_row(self, parent, title, hint, values, variable):
         row, text = self._row(parent)
         self._label(text, title, 10, bold=True).pack(anchor="w")
-        self._caption(text, hint, wrap=self.CONTENT_W - 240).pack(anchor="w")
+        self._caption(text, hint, wrap=self.CONTENT_W - 240).pack(anchor="w", pady=(1, 0))
         select = RoundSelect(row, values, variable, self.c)
-        select.pack(side="right", padx=(10, 0))
+        select.pack(side="right", padx=(12, 0))
         return select
 
-    def _entry_block(self, parent, title, hint, variable, show=None):
-        self._label(parent, title, 10, bold=True).pack(anchor="w", pady=(8, 0))
+    def _entry_block(self, parent, title, hint, variable, show=None,
+                     placeholder=None, first=False):
+        self._label(parent, title, 10, bold=True).pack(
+            anchor="w", pady=(4 if first else 16, 0),
+        )
         if hint:
-            self._caption(parent, hint).pack(anchor="w")
-        entry = RoundEntry(parent, variable, self.c, width=self.CONTENT_W, show=show)
-        entry.pack(anchor="w", pady=(6, 4))
+            self._caption(parent, hint).pack(anchor="w", pady=(1, 0))
+        entry = RoundEntry(parent, variable, self.c, width=self.CONTENT_W,
+                           show=show, placeholder=placeholder)
+        entry.pack(anchor="w", pady=(5, 5))
         return entry
 
     # -- window ------------------------------------------------------------
@@ -2694,24 +2958,25 @@ class SettingsWindow:
             except Exception:
                 pass
 
-        outer = tk.Frame(win, bg=c["bg"], padx=self.PAD, pady=14)
+        outer = tk.Frame(win, bg=c["bg"])
         outer.pack(fill="both", expand=True)
         outer.grid_columnconfigure(0, weight=1)
         outer.grid_rowconfigure(1, weight=1)
 
         head = tk.Frame(outer, bg=c["bg"])
-        head.grid(row=0, column=0, sticky="ew", pady=(0, 14))
+        head.grid(row=0, column=0, sticky="ew", padx=(self.PAD, self.RIGHT_PAD),
+                  pady=(16, 12))
 
         titles = tk.Frame(head, bg=c["bg"])
         titles.pack(side="left", fill="x", expand=True)
-        self._label(titles, tr("settings_title"), 15, bold=True,
+        self._label(titles, tr("settings_title"), 14, bold=True,
                     bg=c["bg"]).pack(anchor="w")
         self._label(titles, tr("settings_subtitle"), 9,
-                    color=c["muted"], bg=c["bg"]).pack(anchor="w", pady=(1, 0))
+                    color=c["muted"], bg=c["bg"]).pack(anchor="w", pady=(2, 0))
 
         lang_select = RoundSelect(
             head, [label for _code, label in LANGUAGES], self.var_lang, c,
-            width=118, height=30, bg=c["bg"],
+            width=126, height=32, bg=c["bg"],
         )
         self.lang_select = lang_select
         lang_select.pack(side="right", padx=(12, 0), pady=(2, 0))
@@ -2719,19 +2984,27 @@ class SettingsWindow:
 
         body_area = tk.Frame(outer, bg=c["bg"])
         body_area.grid(row=1, column=0, sticky="nsew")
+        body_area.grid_columnconfigure(0, weight=1)
+        body_area.grid_rowconfigure(0, weight=1)
+        self._scroll_anim_job = None
+        self._scroll_pos = 0.0
+        self._scroll_target = 0.0
         self.body_canvas = tk.Canvas(
             body_area, bg=c["bg"], highlightthickness=0, bd=0,
-            width=self.CARD_W - 16, height=1,
+            width=self.WIDTH, height=1,
         )
-        scrollbar = SettingsScrollbar(body_area, self.body_canvas, c)
+        self.body_canvas.grid(row=0, column=0, sticky="nsew")
+        scrollbar = SettingsScrollbar(
+            body_area, self.body_canvas, c,
+            on_user_scroll=self._cancel_smooth_scroll,
+        )
         self.body_canvas.configure(yscrollcommand=scrollbar.set)
-        scrollbar.pack(side="right", fill="y")
-        self.body_canvas.pack(side="left", fill="both", expand=True)
-        self.body = tk.Frame(
-            self.body_canvas, bg=c["bg"], width=self.CARD_W - 16
+        scrollbar.place(
+            relx=1.0, x=-(self.PAD + SettingsScrollbar.WIDTH), y=0, relheight=1.0,
         )
+        self.body = tk.Frame(self.body_canvas, bg=c["bg"], width=self.CARD_W)
         self.body_canvas.create_window(
-            (0, 0), window=self.body, anchor="nw", width=self.CARD_W - 16,
+            self.PAD, 0, window=self.body, anchor="nw", width=self.CARD_W,
         )
         self.body.bind("<Configure>", self._update_scroll_region)
 
@@ -2742,11 +3015,12 @@ class SettingsWindow:
         self._bind_scroll_wheel(body_area)
 
         buttons = tk.Frame(outer, bg=c["bg"])
-        buttons.grid(row=2, column=0, sticky="ew", pady=(2, 0))
+        buttons.grid(row=2, column=0, sticky="ew", padx=(self.PAD, self.RIGHT_PAD),
+                     pady=(12, 16))
         RoundButton(buttons, tr("cancel"), self.close, c, kind="ghost",
-                    height=34, radius=10, bg=c["bg"]).pack(side="right")
+                    height=38, radius=10, bg=c["bg"]).pack(side="right")
         RoundButton(buttons, tr("save"), self.save, c, kind="primary",
-                    height=34, radius=10, bg=c["bg"]).pack(side="right", padx=(0, 8))
+                    height=38, radius=10, bg=c["bg"]).pack(side="right", padx=(0, 10))
 
         win.bind("<Escape>", lambda _e: self.close())
         win.bind("<Return>", lambda _e: self.save())
@@ -2761,6 +3035,7 @@ class SettingsWindow:
         win = self.win
         if win is None or self.win_anim is None or self._home is None:
             return
+        self.win_anim.cancel()
         w, h, x, y = self._home
         try:
             win.attributes("-alpha", 0.0)
@@ -2770,6 +3045,10 @@ class SettingsWindow:
         self._disable_maximize()
         win.lift()
         win.focus_force()
+        # Drain the first Map/Expose/paint burst before starting the clock.
+        # Otherwise Tcl coalesces the first ~80 ms of 1 ms timers into 15–18 ms
+        # gaps while the freshly mapped window is still doing initial layout.
+        win.update()
 
         def frame(t):
             win.attributes("-alpha", t)
@@ -2812,6 +3091,7 @@ class SettingsWindow:
             self._bind_scroll_wheel(child)
 
     def _unbind_scroll_wheel(self):
+        self._cancel_smooth_scroll()
         for widget, function_id in self._wheel_bindings:
             try:
                 widget.unbind("<MouseWheel>", function_id)
@@ -2820,18 +3100,116 @@ class SettingsWindow:
         self._wheel_bindings.clear()
 
     def _on_mousewheel(self, event):
-        steps = int(-event.delta / 120 * 3)
-        if steps == 0 and event.delta:
-            steps = -1 if event.delta > 0 else 1
-        if steps:
-            self.body_canvas.yview_scroll(steps, "units")
+        delta = float(getattr(event, "delta", 0.0) or 0.0)
+        if not delta:
+            return "break"
+        total, viewport = self._scroll_metrics()
+        max_scroll = max(0.0, total - viewport)
+        if max_scroll <= 0.0:
+            return "break"
+        if self._scroll_anim_job is None:
+            self._scroll_pos = self._current_scroll_pixels()
+            self._scroll_target = self._scroll_pos
+            self._scroll_last_draw = 0.0
+        step = -delta / 120.0 * self.WHEEL_NOTCH_PX
+        self._scroll_target = max(
+            0.0, min(max_scroll, self._scroll_target + step),
+        )
+        if self._scroll_anim_job is None:
+            self._scroll_last_tick = time.perf_counter()
+            self._scroll_anim_job = self.body_canvas.after(1, self._scroll_tick)
         return "break"
+
+    def _scroll_metrics(self):
+        canvas = self.body_canvas
+        if canvas is None:
+            return 0.0, 1.0
+        try:
+            bbox = canvas.bbox("all")
+            viewport = max(1.0, float(canvas.winfo_height()))
+        except Exception:
+            return 0.0, 1.0
+        if not bbox:
+            return 0.0, viewport
+        return max(0.0, float(bbox[3] - bbox[1])), viewport
+
+    def _current_scroll_pixels(self):
+        canvas = self.body_canvas
+        if canvas is None:
+            return 0.0
+        try:
+            first = float(canvas.yview()[0])
+        except Exception:
+            return 0.0
+        total, _viewport = self._scroll_metrics()
+        return max(0.0, first * total)
+
+    def _cancel_smooth_scroll(self):
+        job, self._scroll_anim_job = self._scroll_anim_job, None
+        if job is not None and self.body_canvas is not None:
+            try:
+                self.body_canvas.after_cancel(job)
+            except Exception:
+                pass
+        if self.body_canvas is not None:
+            self._scroll_pos = self._current_scroll_pixels()
+            self._scroll_target = self._scroll_pos
+
+    def _scroll_tick(self):
+        self._scroll_anim_job = None
+        canvas = self.body_canvas
+        if canvas is None:
+            return
+        try:
+            if not canvas.winfo_exists():
+                return
+        except Exception:
+            return
+        now = time.perf_counter()
+        dt = max(0.0, now - self._scroll_last_tick)
+        self._scroll_last_tick = now
+        total, viewport = self._scroll_metrics()
+        max_scroll = max(0.0, total - viewport)
+        self._scroll_pos = max(0.0, min(max_scroll, self._scroll_pos))
+        self._scroll_target = max(0.0, min(max_scroll, self._scroll_target))
+        remaining = self._scroll_target - self._scroll_pos
+        if abs(remaining) <= 0.2:
+            self._scroll_pos = self._scroll_target
+            done = True
+        else:
+            # Frame-rate independent exponential follow: new wheel events only
+            # move the target, so repeated notches join into one smooth glide.
+            alpha = 1.0 - math.exp(-dt / self.SCROLL_TAU)
+            self._scroll_pos += remaining * alpha
+            done = False
+        if done or now - self._scroll_last_draw >= Animator.FRAME_S:
+            if total > 0.0:
+                canvas.yview_moveto(self._scroll_pos / total)
+            self._scroll_last_draw = now
+        if done:
+            self._scroll_pos = self._current_scroll_pixels()
+            self._scroll_target = self._scroll_pos
+        else:
+            self._scroll_anim_job = canvas.after(1, self._scroll_tick)
 
     def _update_scroll_region(self, _event=None):
         if self.body_canvas is not None:
-            self.body_canvas.configure(
-                scrollregion=self.body_canvas.bbox("all")
-            )
+            bbox = self.body_canvas.bbox("all")
+            if bbox:
+                # Start at x=0 so Tk never shifts the inset content column.
+                self.body_canvas.configure(
+                    scrollregion=(0, bbox[1], self.WIDTH, bbox[3])
+                )
+                if self._scroll_anim_job is None:
+                    self._scroll_pos = self._current_scroll_pixels()
+                    self._scroll_target = self._scroll_pos
+                else:
+                    total, viewport = self._scroll_metrics()
+                    max_scroll = max(0.0, total - viewport)
+                    self._scroll_pos = max(0.0, min(max_scroll, self._scroll_pos))
+                    self._scroll_target = max(
+                        0.0, min(max_scroll, self._scroll_target),
+                    )
 
     def _resize(self):
         if self.win is None:
@@ -2855,8 +3233,14 @@ class SettingsWindow:
         self._section(body, tr("section_connection"))
         holder, card = self._card(body)
 
-        self._entry_block(card, tr("device_name"), tr("device_name_hint"), self.var_name)
-        self._entry_block(card, tr("window_title"), tr("window_title_hint"), self.var_window)
+        self._entry_block(
+            card, tr("device_name"), tr("device_name_hint"), self.var_name,
+            placeholder=tr("device_name_placeholder"), first=True,
+        )
+        self._entry_block(
+            card, tr("window_title"), tr("window_title_hint"), self.var_window,
+            placeholder=tr("window_title_placeholder"),
+        )
 
         self._section(body, tr("section_quality"), top=4)
         holder, card = self._card(body)
@@ -2875,10 +3259,12 @@ class SettingsWindow:
                          tr("now_playing_hint"))
         self._toggle_row(card, "animated_backdrop", tr("animated_backdrop_title"),
                          tr("animated_backdrop_hint"))
+        self._divider(card)
         self._toggle_row(card, "sync", tr("sync_title"),
                          tr("sync_hint"))
         self._toggle_row(card, "audio", tr("audio_title"),
                          tr("audio_hint"))
+        self._divider(card)
         self._toggle_row(card, "fullscreen", tr("fullscreen_title"),
                          tr("fullscreen_hint"))
         self._toggle_row(card, "autostart", tr("autostart_title"),

@@ -1,6 +1,6 @@
 ﻿; Inno Setup script for AirMirror - AirPlay receiver for Windows (UxPlay + tray front-end)
 #define AppName "AirMirror"
-#define AppVersion "1.1.1"
+#define AppVersion "1.2.0"
 #define AppPublisher "AirMirror"
 #define AppExe "AirMirror.exe"
 
